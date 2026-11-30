@@ -1,0 +1,10 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+
+data/annual_reports/
+data/processed/
+vector_store/
+
+.DS_Store
