@@ -1,4 +1,8 @@
+import json
+import math
 import os
+import re
+from collections import Counter
 from pathlib import Path
 
 import pandas as pd
@@ -276,6 +280,143 @@ def source_table(df):
         "value": "Value", "unit": "Unit", "page": "PDF page",
     })
     st.dataframe(d, use_container_width=True, hide_index=True)
+
+
+# -------------------- KEYWORD-SEARCH FALLBACK (no FAISS needed) --------------------
+
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
+STOPWORDS = {
+    "the", "a", "an", "of", "and", "or", "to", "in", "on", "for", "is", "are", "was", "were",
+    "what", "which", "who", "how", "by", "with", "as", "at", "from", "that", "this", "it",
+    "its", "be", "has", "have", "had", "do", "does", "did", "each", "their", "about", "me",
+    "tell", "give", "show", "please", "can", "you", "all", "any",
+}
+
+
+def tokenize(text):
+    return [t for t in re.findall(r"[a-z0-9]+", text.lower()) if t not in STOPWORDS and len(t) > 1]
+
+
+def pages_signature():
+    if not PROCESSED_DIR.exists():
+        return tuple()
+    files = sorted(PROCESSED_DIR.glob("*_pages.jsonl"))
+    return tuple((f.name, f.stat().st_mtime) for f in files)
+
+
+def pages_available():
+    return len(pages_signature()) > 0
+
+
+@st.cache_resource(show_spinner=False)
+def build_keyword_index(signature):
+    docs = []
+    for name, _ in signature:
+        parts = name.replace(".jsonl", "").split("_")
+        file_company = parts[0]
+        file_year = parts[1] if len(parts) > 1 else "Unknown"
+        with open(PROCESSED_DIR / name, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                text = str(rec.get("text") or rec.get("page_text") or rec.get("content") or "")
+                if not text.strip():
+                    continue
+                toks = tokenize(text)
+                docs.append({
+                    "company": rec.get("company") or file_company,
+                    "financial_year": rec.get("financial_year") or file_year,
+                    "report_name": rec.get("report_name") or name.replace("_pages.jsonl", " Annual Report"),
+                    "page_number": rec.get("page_number") or rec.get("page") or "Unknown",
+                    "text": text,
+                    "tf": Counter(toks),
+                    "len": max(1, len(toks)),
+                })
+    doc_freq = Counter()
+    for d in docs:
+        doc_freq.update(d["tf"].keys())
+    avg_len = sum(d["len"] for d in docs) / max(1, len(docs))
+    return {"docs": docs, "df": doc_freq, "avg": avg_len}
+
+
+def keyword_search(question, per_company=3):
+    idx = build_keyword_index(pages_signature())
+    docs, n = idx["docs"], len(idx["docs"])
+    q_tokens = tokenize(question)
+    if not q_tokens or n == 0:
+        return []
+
+    low = question.lower()
+    mentioned = [c for c in COMPANIES if c.lower() in low or (c == "HCLTech" and "hcl" in low)]
+    available = sorted({d["company"] for d in docs})
+    targets = [c for c in (mentioned or available) if c in available] or available
+
+    scored = []
+    for d in docs:
+        if d["company"] not in targets:
+            continue
+        score = 0.0
+        for t in q_tokens:
+            f = d["tf"].get(t, 0)
+            if not f:
+                continue
+            dfv = idx["df"][t]
+            idf = math.log(1 + (n - dfv + 0.5) / (dfv + 0.5))
+            score += idf * f * 2.5 / (f + 1.5 * (0.25 + 0.75 * d["len"] / idx["avg"]))
+        if score > 0:
+            scored.append((score, d))
+
+    results = []
+    for comp in targets:
+        top = sorted([x for x in scored if x[1]["company"] == comp], key=lambda x: -x[0])[:per_company]
+        for s, d in top:
+            results.append({
+                "company": d["company"],
+                "report_name": d["report_name"],
+                "financial_year": d["financial_year"],
+                "page_number": d["page_number"],
+                "similarity_score": s,
+                "text": d["text"],
+            })
+    return results
+
+
+def answer_with_keyword_search(question):
+    results = keyword_search(question)
+    if not results:
+        return "I couldn't find relevant passages in the extracted reports. Try rephrasing with specific terms (e.g. 'revenue', 'headcount', 'attrition').", []
+
+    try:
+        client = load_groq_client()
+    except Exception as exc:
+        return f"Groq is not configured ({exc}). Showing the most relevant report passages instead.", results
+
+    context = "\n\n".join(
+        f"[{r['company']} | {r['financial_year']} | PDF page {r['page_number']}]\n{r['text'][:1800]}"
+        for r in results
+    )
+    system = (
+        "You answer questions about company annual reports using ONLY the provided passages. "
+        "Cite every fact as (Company, page N). If the passages do not contain the answer, say so. "
+        "Never invent numbers."
+    )
+    try:
+        resp = client.chat.completions.create(
+            model=GROQ_MODEL,
+            temperature=0.1,
+            messages=[
+                {"role": "system", "content": system},
+                {"role": "user", "content": f"Passages:\n{context}\n\nQuestion: {question}"},
+            ],
+        )
+        return resp.choices[0].message.content, results
+    except Exception as exc:
+        return f"AI summarization failed ({exc}). Showing the most relevant report passages instead.", results
 
 
 # -------------------- SIDEBAR --------------------
@@ -583,15 +724,41 @@ with comparison_tab:
 with assistant_tab:
     st.markdown('<div class="section-title">AI annual report assistant</div>', unsafe_allow_html=True)
     st.markdown(
-        '<div class="section-subtitle">Ask questions grounded in the indexed annual reports. '
+        '<div class="section-subtitle">Ask questions grounded in the annual report PDFs. '
         'Retrieved evidence is shown below each answer.</div>',
         unsafe_allow_html=True,
     )
 
-    if rag_index_ready():
-        st.success("Annual report search index is ready.")
+    index_ok = rag_index_ready()
+    pages_ok = pages_available()
+    can_chat = index_ok or pages_ok
+
+    if index_ok:
+        st.success("Full semantic search index is ready.")
+    elif pages_ok:
+        names = ", ".join(n.replace("_pages.jsonl", "") for n, _ in pages_signature())
+        st.info(
+            f"Quick-search mode: using extracted pages for {names}. "
+            "Build the RAG index in Report Library for better semantic search."
+        )
+        if all(report_status().values()):
+            if st.button("🧠 Build semantic index now", key="btn_build_index_assistant"):
+                try:
+                    with st.spinner("Building FAISS index. This can take several minutes..."):
+                        build_index()
+                    st.cache_resource.clear()
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Index building failed: {exc}")
     else:
-        st.warning("The report index is not available yet. Extract the three FY2026 reports in Report Library and build the index.")
+        st.warning(
+            "No report data found on this server. Go to **Report Library**, upload a report PDF and click "
+            "**Extract report text**. The assistant works as soon as one report is extracted."
+        )
+        st.caption(
+            "Streamlit Cloud forgets uploaded files when the app restarts. To keep them permanently, commit "
+            "`data/processed/*_pages.jsonl` and the `vector_store/` folder to your GitHub repo."
+        )
 
     with st.expander("💡 Example questions"):
         for s in [
@@ -607,7 +774,7 @@ with assistant_tab:
 
     question = st.chat_input(
         "Ask about TCS, Infosys or HCLTech annual reports...",
-        disabled=not rag_index_ready(),
+        disabled=not can_chat,
         key="assistant_chat_input",
     )
 
@@ -619,15 +786,27 @@ with assistant_tab:
         with st.chat_message("assistant"):
             with st.spinner("Searching report passages and preparing cited answer..."):
                 try:
-                    index, metadata, embedding_model, client = get_rag_resources()
-                    answer, retrieved_results = ask_question(question, index, metadata, embedding_model, client)
+                    answer, retrieved_results = None, []
+                    if index_ok:
+                        try:
+                            index, metadata, embedding_model, client = get_rag_resources()
+                            answer, retrieved_results = ask_question(
+                                question, index, metadata, embedding_model, client
+                            )
+                        except Exception as rag_exc:
+                            if not pages_ok:
+                                raise rag_exc
+                            st.caption(f"Semantic search unavailable ({rag_exc}); using quick search.")
+                    if answer is None:
+                        answer, retrieved_results = answer_with_keyword_search(question)
+
                     st.markdown(answer)
 
                     with st.expander("📚 Retrieved report evidence", expanded=True):
                         if retrieved_results:
-                            for idx, item in enumerate(retrieved_results, start=1):
+                            for idx_no, item in enumerate(retrieved_results, start=1):
                                 st.markdown(
-                                    f"**{idx}. {item.get('company', 'Unknown')}** "
+                                    f"**{idx_no}. {item.get('company', 'Unknown')}** "
                                     f"— {item.get('report_name', 'Annual Report')}"
                                 )
                                 st.caption(
@@ -635,7 +814,7 @@ with assistant_tab:
                                     f"| PDF page: {item.get('page_number', 'Unknown')} "
                                     f"| Retrieval score: {item.get('similarity_score', 0):.3f}"
                                 )
-                                st.write(item.get("text", ""))
+                                st.write(item.get("text", "")[:1500])
                                 st.divider()
                         else:
                             st.write("No report passages were retrieved.")
@@ -644,7 +823,7 @@ with assistant_tab:
                 except Exception as exc:
                     error_text = (
                         f"Unable to generate an answer: {exc}\n\n"
-                        "Check the FAISS index files and GROQ_API_KEY configuration."
+                        "Check the report files and GROQ_API_KEY in Streamlit secrets."
                     )
                     st.error(error_text)
                     st.session_state.chat_messages.append({"role": "assistant", "content": error_text})
