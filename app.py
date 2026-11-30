@@ -257,7 +257,10 @@ def bar_fig(df, metric, year, companies, show_values=True, horizontal=False, hei
         fig = px.bar(sub, x="company", y="value", **kwargs)
     fig.update_traces(textposition="outside", cliponaxis=False, marker_line_width=0)
     fig.update_layout(showlegend=False, bargap=0.35)
-    fig.update_yaxes(title=unit) if not horizontal else fig.update_xaxes(title=unit)
+    if horizontal:
+        fig.update_xaxes(title=unit)
+    else:
+        fig.update_yaxes(title=unit)
     return style_fig(fig, height, f"{metric} · {year}")
 
 
@@ -290,6 +293,7 @@ with st.sidebar:
         "Use built-in reference figures",
         value=st.session_state.use_reference,
         help="Shows charts immediately. An uploaded CSV always takes priority.",
+        key="sidebar_use_reference",
     )
     st.divider()
     st.markdown("**System status**")
@@ -427,6 +431,7 @@ with comparison_tab:
             data=template_df.to_csv(index=False),
             file_name="itlens_financial_data_template.csv",
             mime="text/csv",
+            key="dl_template",
         )
         csv_upload = st.file_uploader("Choose financial data CSV", type=["csv"], key="financial_data_upload")
         if csv_upload is not None:
@@ -437,7 +442,7 @@ with comparison_tab:
             except Exception as exc:
                 st.error(f"CSV validation failed: {exc}")
         if isinstance(st.session_state.financial_df, pd.DataFrame):
-            if st.button("Clear uploaded dataset"):
+            if st.button("Clear uploaded dataset", key="btn_clear_dataset"):
                 st.session_state.financial_df = None
                 st.rerun()
 
@@ -564,6 +569,7 @@ with comparison_tab:
                     data=filtered.to_csv(index=False),
                     file_name="itlens_filtered_comparison.csv",
                     mime="text/csv",
+                    key="dl_filtered",
                 )
 
         with st.expander("🧾 Explore all financial records"):
@@ -602,6 +608,7 @@ with assistant_tab:
     question = st.chat_input(
         "Ask about TCS, Infosys or HCLTech annual reports...",
         disabled=not rag_index_ready(),
+        key="assistant_chat_input",
     )
 
     if question:
@@ -642,7 +649,7 @@ with assistant_tab:
                     st.error(error_text)
                     st.session_state.chat_messages.append({"role": "assistant", "content": error_text})
 
-    if st.button("🧹 Clear conversation"):
+    if st.button("🧹 Clear conversation", key="btn_clear_chat"):
         st.session_state.chat_messages = []
         st.rerun()
 
@@ -670,7 +677,7 @@ with library_tab:
     if pdf_file is not None:
         st.caption(f"{pdf_file.name} · {pdf_file.size / (1024 * 1024):.2f} MB")
 
-    if st.button("⚙️ Extract report text", type="primary", use_container_width=True, disabled=pdf_file is None):
+    if st.button("⚙️ Extract report text", type="primary", use_container_width=True, disabled=pdf_file is None, key="btn_extract"):
         if not upload_year.strip():
             st.error("Please enter the financial year.")
         else:
@@ -702,6 +709,7 @@ with library_tab:
         type="primary",
         use_container_width=True,
         disabled=not all(current_status.values()),
+        key="btn_build_index",
     ):
         try:
             with st.spinner("Creating embeddings and building the FAISS index. The first run may take several minutes..."):
