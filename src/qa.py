@@ -1,4 +1,3 @@
-
 import json
 import os
 import re
@@ -35,7 +34,7 @@ def load_groq_client():
 
     if not api_key:
         raise ValueError(
-            "GROQ_API_KEY not found. Check your .env file."
+            "GROQ_API_KEY not found. Check your .env file or Streamlit secrets."
         )
 
     return Groq(api_key=api_key)
@@ -58,7 +57,29 @@ def load_vector_database():
     return index, metadata, model
 
 
+COMPANY_ALIASES = {
+    "TCS": ["tcs", "tata consultancy"],
+    "Infosys": ["infosys"],
+    "HCLTech": ["hcltech", "hcl tech", "hcl"],
+}
+
+
+def detect_companies(question):
+    low = question.lower()
+    return [
+        company
+        for company, aliases in COMPANY_ALIASES.items()
+        if any(re.search(rf"\b{re.escape(alias)}\b", low) for alias in aliases)
+    ]
+
+
 def search_reports(question, index, metadata, model, top_k=5):
+    """
+    Semantic search that is company-aware:
+    - If the question names companies, only those companies are searched.
+    - Otherwise results are balanced across all companies so one report
+      cannot crowd out the others (e.g. "headcount of each company").
+    """
 
     query_embedding = model.encode(
         [question],
@@ -66,26 +87,33 @@ def search_reports(question, index, metadata, model, top_k=5):
         normalize_embeddings=True
     )
 
+    # Flat index: scoring every chunk is cheap and avoids missing a company.
     scores, indices = index.search(
         query_embedding.astype("float32"),
-        min(top_k, index.ntotal)
+        index.ntotal
     )
 
-    results = []
-
+    ranked = []
     for score, idx in zip(scores[0], indices[0]):
-
         if idx == -1:
             continue
-
         result = metadata[idx].copy()
         result["similarity_score"] = float(score)
+        ranked.append(result)
 
-        results.append(result)
+    mentioned = detect_companies(question)
+    available = sorted({item.get("company", "Unknown") for item in ranked})
+    targets = [c for c in mentioned if c in available] or available
 
+    per_company = top_k if len(targets) == 1 else max(2, top_k // len(targets) + 1)
+
+    results = []
+    for company in targets:
+        company_hits = [r for r in ranked if r.get("company") == company]
+        results.extend(company_hits[:per_company])
+
+    results.sort(key=lambda r: r["similarity_score"], reverse=True)
     return results
-
-
 
 
 def generate_answer(question, results, client):
@@ -199,121 +227,30 @@ Now provide a clear, accurate answer with citations.
     )
 
     answer = response.choices[0].message.content.strip()
-    print("\nRAW GROQ ANSWER:", repr(answer))
 
-    if "NOT_FOUND" in answer.upper():
+    # Only treat as "not found" when the model's answer IS the marker.
+    if answer.upper().replace("`", "").strip().startswith("NOT_FOUND"):
         return "Not found in the provided annual reports."
 
-   # Support both [S3] and 【S3】 citation formats
-    used_sources = re.findall(
-        r"(?:\[|【)(S\d+)(?:\]|】)",
-        answer
-)
-
-    valid_sources = set(source_map.keys())
-
-    if not used_sources:
-        return "Answer generated without valid citations. Please retry."
-
-    if any(source not in valid_sources for source in used_sources):
-        return "Invalid source citation. Please retry."
-
-    for source_id in set(used_sources):
-
-        source = source_map[source_id]
-
-        citation = (
-            f"[{source.get('company', 'Unknown')}, "
+    def citation_for(source):
+        return (
+            f"{source.get('company', 'Unknown')}, "
             f"{source.get('report_name', 'Annual Report')}, "
-            f"PDF p.{source.get('page_number', 'Unknown')}]"
+            f"PDF p.{source.get('page_number', 'Unknown')}"
         )
 
-        answer = answer.replace(
-            f"[{source_id}]",
-            citation
-        )
-        answer = answer.replace(
-            f"[{source_id}]",
-            citation
-)
-
-    return answer
-
-
-def ask_question(question, index, metadata, embedding_model, client):
-
-    results = search_reports(
-        question,
-        index,
-        metadata,
-        embedding_model,
-        top_k=5
+    # Handles [S1], [S1, S3], [S1][S2] and 【S1】 forms.
+    group_pattern = re.compile(
+        r"[\[【]\s*(S\d+(?:\s*[,;/&]\s*S\d+)*)\s*[\]】]"
     )
 
-    answer = generate_answer(
-        question,
-        results,
-        client
-    )
+    found_valid = False
 
-    return answer, results
-
-
-# Terminal testing
-
-# Terminal testing
-if __name__ == "__main__":
-
-    print("Loading FAISS database...")
-
-    index, metadata, embedding_model = load_vector_database()
-
-    print("Connecting to Groq...")
-
-    client = load_groq_client()
-
-    print("\nITLens AI Report Assistant is Ready!")
-
-    while True:
-
-        question = input("\nEnter your question (or exit): ")
-
-        if question.lower().strip() == "exit":
-            break
-
-        if not question.strip():
-            print("Please enter a question.")
-            continue
-
-        try:
-
-            answer, results = ask_question(
-                question,
-                index,
-                metadata,
-                embedding_model,
-                client
-            )
-
-            print("\nRETRIEVED SOURCES:\n")
-
-            for i, result in enumerate(results, start=1):
-
-                print(f"\nSource {i}")
-                print("Company:", result.get("company"))
-                print("Report:", result.get("report_name"))
-                print("FY:", result.get("financial_year"))
-                print("Page:", result.get("page_number"))
-                print(
-                    "Similarity:",
-                    round(result.get("similarity_score", 0), 4)
-                )
-                print("Text:", result.get("text", "")[:1000])
-                print("-" * 60)
-
-            print("\nAI ANSWER:\n")
-            print(answer)
-
-        except Exception as error:
-
-            print("\nError:", error)
+    def replace_group(match):
+        nonlocal found_valid
+        ids = re.findall(r"S\d+", match.group(1))
+        parts = [citation_for(source_map[i]) for i in ids if i in source_map]
+        if not parts:
+            return ""
+        found_valid = True
+        return
