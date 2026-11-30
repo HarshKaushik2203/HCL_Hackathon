@@ -1,895 +1,638 @@
-import os
-from pathlib import Path
-
+import streamlit as st
 import pandas as pd
 import plotly.express as px
-import streamlit as st
-
 from src.extract_reports import extract_pdf
-from src.build_index import build_index
-from src.qa import ask_question, load_groq_client, load_vector_database
 
 
-# ============================================================
-# ITLENS AI — INTERACTIVE STREAMLIT FRONTEND
-# Existing backend functions preserved:
-#   extract_pdf(uploaded_file, company, financial_year)
-#   build_index()
-#   load_vector_database()
-#   load_groq_client()
-#   ask_question(question, index, metadata, embedding_model, client)
-# ============================================================
-
-BASE_DIR = Path(__file__).resolve().parent
-PROCESSED_DIR = BASE_DIR / "data" / "processed"
-VECTOR_DIR = BASE_DIR / "vector_store"
-
-COMPANIES = ["TCS", "Infosys", "HCLTech"]
-EXPECTED_REPORTS = [
-    "TCS_FY2026_pages.jsonl",
-    "Infosys_FY2026_pages.jsonl",
-    "HCLTech_FY2026_pages.jsonl",
-]
-REQUIRED_CSV_COLUMNS = [
-    "company", "financial_year", "metric", "value", "unit", "page"
-]
-
-
-# -------------------- PAGE CONFIG --------------------
+# --------------------------------------------------
+# 1. PAGE CONFIGURATION
+# --------------------------------------------------
 
 st.set_page_config(
     page_title="ITLens AI | Annual Report Intelligence",
     page_icon="📊",
     layout="wide",
-    initial_sidebar_state="expanded",
+    initial_sidebar_state="expanded"
 )
 
 
-# -------------------- SECRETS --------------------
+# --------------------------------------------------
+# 2. CUSTOM CSS
+# --------------------------------------------------
 
-# load_groq_client() reads GROQ_API_KEY from the environment.
-# qa.py also loads the local .env file.
-try:
-    if "GROQ_API_KEY" in st.secrets:
-        os.environ["GROQ_API_KEY"] = st.secrets["GROQ_API_KEY"]
-except Exception:
-    pass
-
-
-# -------------------- SESSION STATE --------------------
-
-defaults = {
-    "extraction_history": [],
-    "chat_messages": [],
-    "financial_df": None,
-}
-for key, value in defaults.items():
-    if key not in st.session_state:
-        st.session_state[key] = value
-
-
-# -------------------- CUSTOM CSS --------------------
-
-st.markdown(
-    """
-    <style>
-    .stApp {
-        background: #f4f7fb;
+st.markdown("""
+<style>
+    .main {
+        background-color: #f6f8fc;
     }
+
     .block-container {
-        max-width: 1500px;
-        padding-top: 1.25rem;
-        padding-bottom: 2.5rem;
+        padding-top: 1.5rem;
+        padding-bottom: 2rem;
     }
+
     .hero {
-        background: linear-gradient(115deg, #102a43 0%, #155e75 58%, #1596a5 100%);
-        padding: 30px 34px;
-        border-radius: 20px;
+        padding: 25px 30px;
+        border-radius: 16px;
+        background: linear-gradient(110deg, #102a43, #176b87);
+        color: white;
         margin-bottom: 22px;
-        box-shadow: 0 8px 24px rgba(15, 45, 70, .12);
     }
+
     .hero h1 {
-        color: #ffffff;
-        font-size: 2.35rem;
-        font-weight: 800;
-        margin: 0 0 5px 0;
+        color: white;
+        font-size: 34px;
+        margin-bottom: 5px;
     }
+
     .hero p {
-        color: #e0f2fe;
-        margin: 4px 0;
-        font-size: 1rem;
+        color: #d9edf5;
+        font-size: 15px;
+        margin-bottom: 0;
     }
-    .section-title {
-        color: #12304a;
-        font-size: 1.45rem;
-        font-weight: 750;
-        margin: 4px 0 5px 0;
-    }
-    .section-subtitle {
-        color: #64748b;
-        font-size: .92rem;
-        margin-bottom: 16px;
-    }
+
     div[data-testid="stMetric"] {
-        background: #ffffff;
-        border: 1px solid #e5edf5;
-        border-radius: 14px;
-        padding: 15px 17px;
-        box-shadow: 0 3px 12px rgba(15, 40, 70, .045);
+        background-color: white;
+        border: 1px solid #e7edf4;
+        padding: 16px;
+        border-radius: 12px;
+        box-shadow: 0 2px 8px rgba(20, 40, 70, 0.04);
     }
-    div[data-testid="stMetricLabel"] {
+
+    .section-heading {
+        color: #17324d;
+        font-size: 22px;
+        font-weight: 700;
+        margin-top: 12px;
+        margin-bottom: 10px;
+    }
+
+    .small-note {
         color: #64748b;
-    }
-    div.stButton > button, div.stDownloadButton > button {
-        border-radius: 10px;
-        font-weight: 650;
-        min-height: 2.6rem;
-    }
-    div[data-testid="stTabs"] button {
-        font-weight: 650;
-    }
-    .mini-card {
-        background: #ffffff;
-        border: 1px solid #e5edf5;
-        border-radius: 14px;
-        padding: 17px;
-        min-height: 125px;
-    }
-    .mini-card h4 {
-        color: #12304a;
-        margin: 0 0 8px 0;
-    }
-    .mini-card p {
-        color: #64748b;
-        margin: 0;
-        font-size: .9rem;
-    }
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
-
-
-# -------------------- HELPERS --------------------
-
-def report_status():
-    return {
-        filename: (PROCESSED_DIR / filename).exists()
-        for filename in EXPECTED_REPORTS
+        font-size: 13px;
     }
 
-
-def rag_index_ready():
-    return (
-        (VECTOR_DIR / "index.faiss").exists()
-        and (VECTOR_DIR / "metadata.json").exists()
-    )
-
-
-@st.cache_resource(show_spinner=False)
-def get_rag_resources():
-    index, metadata, embedding_model = load_vector_database()
-    client = load_groq_client()
-    return index, metadata, embedding_model, client
+    div.stButton > button {
+        border-radius: 9px;
+        font-weight: 600;
+    }
+</style>
+""", unsafe_allow_html=True)
 
 
-def load_financial_csv(uploaded_file):
-    """Validate and normalize the user's source CSV."""
-    df = pd.read_csv(uploaded_file)
-    missing = set(REQUIRED_CSV_COLUMNS) - set(df.columns)
-    if missing:
-        raise ValueError(
-            "Missing required columns: " + ", ".join(sorted(missing))
-        )
+# --------------------------------------------------
+# 3. SESSION STATE
+# --------------------------------------------------
 
-    df = df[REQUIRED_CSV_COLUMNS].copy()
-    df["value"] = pd.to_numeric(df["value"], errors="coerce")
-    df["page"] = pd.to_numeric(df["page"], errors="coerce")
-    df = df.dropna(
-        subset=["company", "financial_year", "metric", "value", "page"]
-    )
+if "extraction_history" not in st.session_state:
+    st.session_state.extraction_history = []
 
-    for col in ["company", "financial_year", "metric", "unit"]:
-        df[col] = df[col].astype(str).str.strip()
-
-    df = df[df["company"].isin(COMPANIES)]
-    df = df[
-        (df["metric"] != "")
-        & (df["unit"] != "")
-        & (df["financial_year"] != "")
-    ]
-
-    if df.empty:
-        raise ValueError(
-            "No valid rows found. Check company names, values and required columns."
-        )
-
-    return df
+if "chat_messages" not in st.session_state:
+    st.session_state.chat_messages = []
 
 
-def make_chart_data(df, metric, year, selected_companies):
-    subset = df[
-        (df["metric"] == metric)
-        & (df["financial_year"] == year)
-        & (df["company"].isin(selected_companies))
-    ].copy()
-    return subset
-
-
-def chart_theme(fig, height=430):
-    fig.update_layout(
-        template="plotly_white",
-        height=height,
-        margin=dict(l=25, r=25, t=65, b=25),
-        hoverlabel=dict(font_size=13),
-        legend_title_text="Company",
-        title_x=0.02,
-    )
-    return fig
-
-
-def render_source_table(df):
-    display = df[
-        ["company", "financial_year", "metric", "value", "unit", "page"]
-    ].copy()
-    display = display.rename(
-        columns={
-            "company": "Company",
-            "financial_year": "Financial year",
-            "metric": "Metric",
-            "value": "Value",
-            "unit": "Unit",
-            "page": "PDF page",
-        }
-    )
-    st.dataframe(display, use_container_width=True, hide_index=True)
-
-
-# -------------------- SIDEBAR --------------------
+# --------------------------------------------------
+# 4. SIDEBAR
+# --------------------------------------------------
 
 with st.sidebar:
-    st.markdown("## 📊 ITLens AI")
-    st.caption("Annual Report Intelligence")
+    st.title("📊 ITLens AI")
+    st.caption("Annual Report Intelligence Platform")
     st.divider()
 
-    st.markdown("**Companies under analysis**")
-    for company_name in COMPANIES:
-        st.markdown(f"• {company_name}")
+    st.markdown("### Navigation")
+    st.markdown("""
+    - 📌 Overview
+    - 📈 Company Comparison
+    - 🤖 AI Report Assistant
+    - 📂 Report Library
+    """)
 
     st.divider()
-    st.markdown("**System status**")
-    statuses = report_status()
-    count_ready = sum(statuses.values())
-    st.progress(count_ready / 3, text=f"{count_ready}/3 reports extracted")
 
-    if rag_index_ready():
-        st.success("RAG index available")
-    else:
-        st.warning("RAG index not built")
+    st.markdown("### Companies")
+    st.write("• TCS")
+    st.write("• Infosys")
+    st.write("• HCLTech")
 
     st.divider()
-    st.caption("HCL Hackathon 2026")
+    st.caption("HCL Hackathon Project | 2026")
 
 
-# -------------------- HERO --------------------
+# --------------------------------------------------
+# 5. HEADER
+# --------------------------------------------------
 
-st.markdown(
-    """
-    <div class="hero">
-        <h1>📊 ITLens AI</h1>
-        <p><b>Annual Report Intelligence & Comparison Platform</b></p>
-        <p>Explore financial performance, compare companies and ask questions
-        using evidence from annual reports.</p>
-    </div>
-    """,
-    unsafe_allow_html=True,
+st.markdown("""
+<div class="hero">
+    <h1>📊 ITLens AI</h1>
+    <p>Annual Report Intelligence & Comparison Platform</p>
+    <p>Explore financial performance and ask questions using
+    evidence from company annual reports.</p>
+</div>
+""", unsafe_allow_html=True)
+
+
+# --------------------------------------------------
+# 6. LOAD FINANCIAL DATA
+# --------------------------------------------------
+
+st.markdown("### 📥 Financial Data")
+
+st.caption(
+    "Upload a structured CSV containing financial figures extracted "
+    "from the annual reports. Charts will use only the uploaded data."
 )
 
+with st.expander("View required CSV format"):
+    st.write(
+        "Your CSV should contain these columns: "
+        "company, financial_year, metric, value, unit, page"
+    )
 
-# -------------------- TOP LEVEL TABS --------------------
+    template = pd.DataFrame({
+        "company": ["TCS", "Infosys", "HCLTech"],
+        "financial_year": ["FY2026", "FY2026", "FY2026"],
+        "metric": ["Revenue", "Revenue", "Revenue"],
+        "value": [0, 0, 0],
+        "unit": ["INR crore", "INR crore", "INR crore"],
+        "page": [0, 0, 0]
+    })
 
-overview_tab, comparison_tab, assistant_tab, library_tab = st.tabs(
-    [
-        "🏠 Overview",
-        "📈 Interactive Dashboard",
-        "🤖 AI Report Assistant",
-        "📂 Report Library",
-    ]
+    st.dataframe(template, use_container_width=True, hide_index=True)
+
+    st.download_button(
+        "⬇️ Download CSV Template",
+        data=template.to_csv(index=False),
+        file_name="itlens_financial_data_template.csv",
+        mime="text/csv"
+    )
+
+financial_csv = st.file_uploader(
+    "Upload extracted financial data (CSV)",
+    type=["csv"],
+    key="financial_csv"
 )
 
+financial_data = None
 
-# ============================================================
-# OVERVIEW
-# ============================================================
+if financial_csv is not None:
+    try:
+        financial_data = pd.read_csv(financial_csv)
+
+        required_columns = {
+            "company", "financial_year", "metric",
+            "value", "unit", "page"
+        }
+
+        if not required_columns.issubset(financial_data.columns):
+            st.error(
+                "CSV format is incorrect. Please use the required "
+                "columns shown above."
+            )
+            financial_data = None
+        else:
+            financial_data["value"] = pd.to_numeric(
+                financial_data["value"], errors="coerce"
+            )
+            financial_data["page"] = pd.to_numeric(
+                financial_data["page"], errors="coerce"
+            )
+
+            financial_data = financial_data.dropna(
+                subset=["company", "financial_year", "metric", "value"]
+            )
+
+            st.success(
+                f"Loaded {len(financial_data)} financial records."
+            )
+
+    except Exception as error:
+        st.error(f"Unable to read CSV: {error}")
+
+
+# --------------------------------------------------
+# 7. MAIN TABS
+# --------------------------------------------------
+
+overview_tab, comparison_tab, assistant_tab, library_tab = st.tabs([
+    "🏠 Overview",
+    "📈 Company Comparison",
+    "🤖 AI Assistant",
+    "📂 Report Library"
+])
+
+
+# --------------------------------------------------
+# 8. OVERVIEW TAB
+# --------------------------------------------------
 
 with overview_tab:
-    st.markdown(
-        '<div class="section-title">Your annual report workspace</div>',
-        unsafe_allow_html=True,
-    )
-    st.markdown(
-        '<div class="section-subtitle">A single place to explore company data, '
-        'trace report evidence and query annual reports.</div>',
-        unsafe_allow_html=True,
-    )
 
-    statuses = report_status()
-    report_count = sum(statuses.values())
-    financial_df = st.session_state.financial_df
+    st.markdown('<div class="section-heading">Platform Overview</div>',
+                unsafe_allow_html=True)
 
-    metric_count = (
-        financial_df["metric"].nunique()
-        if isinstance(financial_df, pd.DataFrame)
-        else 0
-    )
-    record_count = (
-        len(financial_df)
-        if isinstance(financial_df, pd.DataFrame)
-        else 0
-    )
-    year_count = (
-        financial_df["financial_year"].nunique()
-        if isinstance(financial_df, pd.DataFrame)
-        else 0
-    )
+    if financial_data is not None and not financial_data.empty:
 
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Companies in scope", "3", "TCS · Infosys · HCLTech")
-    m2.metric("Reports extracted", f"{report_count}/3")
-    m3.metric("Financial metrics loaded", metric_count)
-    m4.metric("Financial data records", record_count)
+        companies_count = financial_data["company"].nunique()
+        metrics_count = financial_data["metric"].nunique()
+        years_count = financial_data["financial_year"].nunique()
+        records_count = len(financial_data)
 
-    st.markdown("### Platform modules")
-    c1, c2, c3 = st.columns(3)
-    with c1:
-        st.markdown(
-            '<div class="mini-card"><h4>📄 Report ingestion</h4>'
-            '<p>Upload PDF reports and extract page-wise text with source metadata.</p></div>',
-            unsafe_allow_html=True,
-        )
-    with c2:
-        st.markdown(
-            '<div class="mini-card"><h4>📈 Interactive analytics</h4>'
-            '<p>Compare verified financial figures using filters and interactive charts.</p></div>',
-            unsafe_allow_html=True,
-        )
-    with c3:
-        st.markdown(
-            '<div class="mini-card"><h4>🤖 Evidence-based Q&A</h4>'
-            '<p>Retrieve report passages and generate answers with company and page citations.</p></div>',
-            unsafe_allow_html=True,
+        c1, c2, c3, c4 = st.columns(4)
+
+        c1.metric("Companies", companies_count)
+        c2.metric("Financial Metrics", metrics_count)
+        c3.metric("Financial Years", years_count)
+        c4.metric("Data Records", records_count)
+
+        st.markdown("#### 📊 Available Financial Data")
+
+        st.dataframe(
+            financial_data,
+            use_container_width=True,
+            hide_index=True
         )
 
-    st.markdown("### Data readiness")
-    report_rows = [
-        {
-            "Company report": filename,
-            "Extraction status": "Ready" if exists else "Not extracted",
-        }
-        for filename, exists in statuses.items()
-    ]
-    st.dataframe(
-        pd.DataFrame(report_rows),
-        use_container_width=True,
-        hide_index=True,
-    )
-
-    if not isinstance(financial_df, pd.DataFrame):
-        st.info(
-            "To populate the financial charts, open Interactive Dashboard and upload "
-            "a CSV containing verified report figures. No sample or fabricated values "
-            "are displayed as company results."
-        )
     else:
-        st.success(
-            f"Financial dataset is loaded with {record_count} records across "
-            f"{year_count} financial year(s)."
+        c1, c2, c3, c4 = st.columns(4)
+
+        c1.metric("Target Companies", "3")
+        c2.metric("Financial Metrics", "—")
+        c3.metric("Reports Processed", len(
+            st.session_state.extraction_history
+        ))
+        c4.metric("Data Records", "—")
+
+        st.info(
+            "Upload your extracted financial data CSV above to populate "
+            "the dashboard with real financial figures and charts."
+        )
+
+    st.markdown("#### 🚀 What you can do with ITLens AI")
+
+    feature1, feature2, feature3 = st.columns(3)
+
+    with feature1:
+        st.markdown("### 📈")
+        st.markdown("**Financial Analysis**")
+        st.write(
+            "Compare revenue, profit, margins and other financial "
+            "indicators across companies."
+        )
+
+    with feature2:
+        st.markdown("### 📊")
+        st.markdown("**Interactive Visualizations**")
+        st.write(
+            "Explore financial trends using interactive charts "
+            "and graphs."
+        )
+
+    with feature3:
+        st.markdown("### 🤖")
+        st.markdown("**AI Report Assistant**")
+        st.write(
+            "Ask questions about annual reports and get "
+            "evidence-backed answers."
         )
 
 
-# ============================================================
-# INTERACTIVE FINANCIAL DASHBOARD
-# ============================================================
+# --------------------------------------------------
+# 9. COMPANY COMPARISON TAB
+# --------------------------------------------------
 
 with comparison_tab:
+
     st.markdown(
-        '<div class="section-title">Financial comparison dashboard</div>',
-        unsafe_allow_html=True,
-    )
-    st.markdown(
-        '<div class="section-subtitle">Filter the data, switch chart types, '
-        'compare companies and trace every displayed figure to its report page.</div>',
-        unsafe_allow_html=True,
+        '<div class="section-heading">Financial Performance Comparison</div>',
+        unsafe_allow_html=True
     )
 
-    with st.expander("📥 Upload financial data / download CSV template", expanded=True):
-        st.write(
-            "Upload verified figures extracted from annual reports. "
-            "Each row should represent one company's metric for one financial year."
-        )
-
-        template_df = pd.DataFrame(
-            {
-                "company": ["TCS", "Infosys", "HCLTech"],
-                "financial_year": ["FY2026", "FY2026", "FY2026"],
-                "metric": ["Revenue", "Revenue", "Revenue"],
-                "value": ["replace_with_verified_value"] * 3,
-                "unit": ["INR crore"] * 3,
-                "page": ["replace_with_pdf_page"] * 3,
-            }
-        )
-        st.download_button(
-            "⬇️ Download CSV template",
-            data=template_df.to_csv(index=False),
-            file_name="itlens_financial_data_template.csv",
-            mime="text/csv",
-        )
-        st.caption(
-            "Replace the example text with actual numeric values and page numbers "
-            "before uploading. Template rows are not real company data."
-        )
-
-        csv_upload = st.file_uploader(
-            "Choose financial data CSV",
-            type=["csv"],
-            key="financial_data_upload",
-        )
-
-        if csv_upload is not None:
-            try:
-                new_df = load_financial_csv(csv_upload)
-                st.session_state.financial_df = new_df
-                st.success(
-                    f"Successfully loaded {len(new_df)} valid financial records."
-                )
-            except Exception as exc:
-                st.error(f"CSV validation failed: {exc}")
-
-        if isinstance(st.session_state.financial_df, pd.DataFrame):
-            if st.button("Clear loaded financial dataset"):
-                st.session_state.financial_df = None
-                st.rerun()
-
-    financial_data = st.session_state.financial_df
-
-    if not isinstance(financial_data, pd.DataFrame) or financial_data.empty:
-        st.markdown("### Dashboard preview")
-        st.info(
-            "Your chart workspace is ready. Upload a verified CSV above to render "
-            "the actual company comparison charts. The app intentionally does not "
-            "invent revenue, profit or margin figures."
-        )
-
-        empty_a, empty_b, empty_c = st.columns(3)
-        empty_a.metric("Bar comparison", "Awaiting data")
-        empty_b.metric("Yearly trend", "Awaiting data")
-        empty_c.metric("Source traceability", "PDF page column required")
-
-        st.markdown("**CSV columns required**")
-        st.code(
-            "company, financial_year, metric, value, unit, page",
-            language="text",
+    if financial_data is None or financial_data.empty:
+        st.warning(
+            "Upload a valid financial data CSV above to generate "
+            "company comparison charts."
         )
 
     else:
-        # Filters
-        all_metrics = sorted(financial_data["metric"].unique().tolist())
-        all_years = sorted(financial_data["financial_year"].unique().tolist())
-        all_companies = sorted(financial_data["company"].unique().tolist())
-
-        f1, f2, f3 = st.columns([1.2, 1, 1.4])
-        with f1:
-            selected_metric = st.selectbox(
-                "Select financial metric",
-                all_metrics,
-                key="dashboard_metric",
-            )
-        with f2:
-            selected_year = st.selectbox(
-                "Select financial year",
-                all_years,
-                key="dashboard_year",
-            )
-        with f3:
-            selected_companies = st.multiselect(
-                "Compare companies",
-                all_companies,
-                default=all_companies,
-                key="dashboard_companies",
-            )
-
-        filtered = make_chart_data(
-            financial_data,
-            selected_metric,
-            selected_year,
-            selected_companies,
+        available_companies = sorted(
+            financial_data["company"].dropna().unique().tolist()
         )
 
-        if filtered.empty:
-            st.warning("No records match these filters. Try another metric or year.")
+        available_metrics = sorted(
+            financial_data["metric"].dropna().unique().tolist()
+        )
+
+        available_years = sorted(
+            financial_data["financial_year"].dropna().unique().tolist()
+        )
+
+        f1, f2, f3 = st.columns(3)
+
+        with f1:
+            selected_metric = st.selectbox(
+                "Select Financial Metric",
+                available_metrics
+            )
+
+        with f2:
+            selected_year = st.selectbox(
+                "Select Financial Year",
+                available_years
+            )
+
+        with f3:
+            selected_companies = st.multiselect(
+                "Select Companies",
+                available_companies,
+                default=available_companies
+            )
+
+        chart_data = financial_data[
+            (financial_data["metric"] == selected_metric)
+            & (financial_data["financial_year"] == selected_year)
+            & (financial_data["company"].isin(selected_companies))
+        ].copy()
+
+        if chart_data.empty:
+            st.warning("No matching financial records were found.")
+
         else:
-            unique_units = filtered["unit"].dropna().unique().tolist()
-            duplicate_company = filtered["company"].duplicated().any()
+            units = chart_data["unit"].dropna().unique()
 
-            # KPI metrics
-            st.markdown("### At-a-glance comparison")
-            kpi_cols = st.columns(max(1, min(3, len(filtered))))
-            for i, (_, row) in enumerate(filtered.head(3).iterrows()):
-                with kpi_cols[i]:
-                    st.metric(
-                        label=row["company"],
-                        value=f"{row['value']:,.2f}",
-                        help=f"{selected_metric} · {selected_year} · {row['unit']}",
-                    )
-
-            if len(unique_units) != 1:
-                st.error(
-                    "The selected records contain different units. "
-                    "Normalize the units before comparing them in one chart."
-                )
-            elif duplicate_company:
+            if len(units) > 1:
                 st.warning(
-                    "There are multiple rows for at least one company for this metric/year. "
-                    "Check whether the rows use different reporting bases or are duplicates. "
-                    "The chart is suppressed to avoid misleading aggregation."
+                    "The selected records use different units. "
+                    "Do not compare them until the units are normalized."
                 )
+
             else:
-                unit = unique_units[0]
-                st.markdown("### 📊 Visual comparison")
+                unit_label = units[0] if len(units) else ""
 
-                chart_col, type_col = st.columns([2, 1])
-                with chart_col:
-                    chart_type = st.selectbox(
-                        "Choose visualization",
-                        [
-                            "Bar chart",
-                            "Horizontal bar chart",
-                            "Donut chart",
-                            "Treemap",
-                        ],
-                        key="financial_chart_type",
-                    )
-                with type_col:
-                    show_values = st.toggle(
-                        "Show values on chart",
-                        value=True,
-                        key="show_chart_values",
-                    )
+                st.markdown("#### Company-wise Comparison")
 
-                if chart_type == "Bar chart":
-                    fig = px.bar(
-                        filtered,
-                        x="company",
-                        y="value",
-                        color="company",
-                        text="value" if show_values else None,
-                        title=f"{selected_metric} comparison · {selected_year}",
-                        labels={"value": f"Value ({unit})", "company": "Company"},
-                        hover_data=["page", "unit"],
-                    )
-                    if show_values:
-                        fig.update_traces(texttemplate="%{text:,.2f}", textposition="outside")
-                elif chart_type == "Horizontal bar chart":
-                    fig = px.bar(
-                        filtered,
-                        x="value",
-                        y="company",
-                        color="company",
-                        orientation="h",
-                        text="value" if show_values else None,
-                        title=f"{selected_metric} comparison · {selected_year}",
-                        labels={"value": f"Value ({unit})", "company": "Company"},
-                        hover_data=["page", "unit"],
-                    )
-                    if show_values:
-                        fig.update_traces(texttemplate="%{text:,.2f}", textposition="outside")
-                elif chart_type == "Donut chart":
-                    fig = px.pie(
-                        filtered,
-                        names="company",
-                        values="value",
-                        hole=0.48,
-                        title=f"{selected_metric} share · {selected_year}",
-                        hover_data=["page", "unit"],
-                    )
-                    if show_values:
-                        fig.update_traces(textinfo="label+percent+value")
-                else:
-                    fig = px.treemap(
-                        filtered,
-                        path=["company"],
-                        values="value",
-                        title=f"{selected_metric} distribution · {selected_year}",
-                        hover_data=["page", "unit"],
-                    )
+                fig = px.bar(
+                    chart_data,
+                    x="company",
+                    y="value",
+                    color="company",
+                    text="value",
+                    title=f"{selected_metric} Comparison — {selected_year}",
+                    labels={
+                        "company": "Company",
+                        "value": f"Value ({unit_label})"
+                    },
+                    hover_data=["page", "unit"]
+                )
 
-                fig = chart_theme(fig, 460)
+                fig.update_traces(textposition="outside")
+                fig.update_layout(
+                    template="plotly_white",
+                    showlegend=False,
+                    height=430,
+                    margin=dict(l=20, r=20, t=65, b=20)
+                )
+
                 st.plotly_chart(fig, use_container_width=True)
 
-                # Year trend
-                trend = financial_data[
+                st.markdown("#### 📉 Financial Data Table")
+
+                st.dataframe(
+                    chart_data[
+                        ["company", "financial_year", "metric",
+                         "value", "unit", "page"]
+                    ],
+                    use_container_width=True,
+                    hide_index=True
+                )
+
+                st.caption(
+                    "Use the page column to trace each figure back "
+                    "to its annual report."
+                )
+
+                # Trend chart when multiple years are available
+                trend_data = financial_data[
                     (financial_data["metric"] == selected_metric)
                     & (financial_data["company"].isin(selected_companies))
                 ].copy()
 
-                if trend["financial_year"].nunique() > 1:
-                    st.markdown("### 📈 Financial trend across years")
-                    trend_units = trend["unit"].dropna().unique().tolist()
-                    if len(trend_units) == 1 and not trend.duplicated(
-                        subset=["company", "financial_year"]
-                    ).any():
-                        trend_fig = px.line(
-                            trend,
-                            x="financial_year",
-                            y="value",
-                            color="company",
-                            markers=True,
-                            title=f"{selected_metric} trend by company",
-                            labels={
-                                "financial_year": "Financial year",
-                                "value": f"Value ({trend_units[0]})",
-                            },
-                            hover_data=["page", "unit"],
-                        )
-                        trend_fig = chart_theme(trend_fig, 420)
-                        st.plotly_chart(trend_fig, use_container_width=True)
-                    else:
-                        st.warning(
-                            "Trend chart requires one common unit and one record "
-                            "per company per financial year."
-                        )
+                if trend_data["financial_year"].nunique() > 1:
+                    st.markdown("#### 📈 Year-wise Financial Trend")
 
-                # Source traceability
-                with st.expander("🔎 View source pages and underlying values", expanded=True):
-                    render_source_table(filtered)
-                    st.caption(
-                        "PDF page numbers are taken from your CSV. Verify that each "
-                        "page reference points to the original annual report."
+                    trend_fig = px.line(
+                        trend_data,
+                        x="financial_year",
+                        y="value",
+                        color="company",
+                        markers=True,
+                        title=f"{selected_metric} Trend Across Financial Years",
+                        labels={
+                            "financial_year": "Financial Year",
+                            "value": f"Value ({unit_label})"
+                        },
+                        hover_data=["page", "unit"]
                     )
 
-                # Download filtered rows
+                    trend_fig.update_layout(
+                        template="plotly_white",
+                        height=430
+                    )
+
+                    st.plotly_chart(
+                        trend_fig,
+                        use_container_width=True
+                    )
+
+                csv_data = chart_data.to_csv(index=False)
+
                 st.download_button(
-                    "⬇️ Download filtered comparison",
-                    data=filtered.to_csv(index=False),
-                    file_name="itlens_filtered_comparison.csv",
-                    mime="text/csv",
+                    "⬇️ Download Comparison Data",
+                    data=csv_data,
+                    file_name="itlens_comparison.csv",
+                    mime="text/csv"
                 )
 
-        # Optional data explorer
-        with st.expander("🧾 Explore all uploaded financial records"):
-            render_source_table(financial_data)
 
-
-# ============================================================
-# AI REPORT ASSISTANT
-# ============================================================
+# --------------------------------------------------
+# 10. AI ASSISTANT TAB
+# --------------------------------------------------
 
 with assistant_tab:
+
     st.markdown(
-        '<div class="section-title">AI annual report assistant</div>',
-        unsafe_allow_html=True,
-    )
-    st.markdown(
-        '<div class="section-subtitle">Ask questions grounded in the indexed '
-        'annual reports. Retrieved evidence is available below each answer.</div>',
-        unsafe_allow_html=True,
+        '<div class="section-heading">🤖 AI Annual Report Assistant</div>',
+        unsafe_allow_html=True
     )
 
-    if rag_index_ready():
-        st.success("Annual report search index is ready.")
-    else:
-        st.warning(
-            "The report index is not available yet. Extract the three FY2026 reports "
-            "in Report Library and build the index."
-        )
+    st.write(
+        "Ask questions about TCS, Infosys and HCLTech annual reports."
+    )
 
-    sample_questions = [
-        "What was the consolidated revenue for FY2026?",
-        "What are the key business segments mentioned in the reports?",
-        "What is the employee headcount reported by each company?",
-    ]
-    with st.expander("💡 Example questions"):
-        for sample in sample_questions:
-            st.markdown(f"• {sample}")
+    st.info(
+        "The chatbot interface is ready, but the RAG/LLM backend "
+        "still needs to be connected."
+    )
 
     for message in st.session_state.chat_messages:
         with st.chat_message(message["role"]):
             st.markdown(message["content"])
 
     question = st.chat_input(
-        "Ask about TCS, Infosys or HCLTech annual reports...",
-        disabled=not rag_index_ready(),
+        "Ask something about the annual reports..."
     )
 
     if question:
-        st.session_state.chat_messages.append(
-            {"role": "user", "content": question}
-        )
+        st.session_state.chat_messages.append({
+            "role": "user",
+            "content": question
+        })
+
         with st.chat_message("user"):
             st.markdown(question)
 
         with st.chat_message("assistant"):
-            with st.spinner("Searching report passages and preparing cited answer..."):
-                try:
-                    index, metadata, embedding_model, client = get_rag_resources()
-                    answer, retrieved_results = ask_question(
-                        question,
-                        index,
-                        metadata,
-                        embedding_model,
-                        client,
-                    )
-                    st.markdown(answer)
+            st.markdown(
+                "The report assistant backend is not connected yet. "
+                "Once integrated, this section will answer using "
+                "annual report evidence and page citations."
+            )
 
-                    with st.expander("📚 Retrieved report evidence", expanded=True):
-                        if retrieved_results:
-                            for idx, item in enumerate(retrieved_results, start=1):
-                                st.markdown(
-                                    f"**{idx}. {item.get('company', 'Unknown')}** "
-                                    f"— {item.get('report_name', 'Annual Report')}"
-                                )
-                                st.caption(
-                                    f"Financial year: {item.get('financial_year', 'Unknown')} "
-                                    f"| PDF page: {item.get('page_number', 'Unknown')} "
-                                    f"| Retrieval score: "
-                                    f"{item.get('similarity_score', 0):.3f}"
-                                )
-                                st.write(item.get("text", ""))
-                                st.divider()
-                        else:
-                            st.write("No report passages were retrieved.")
-
-                    st.session_state.chat_messages.append(
-                        {"role": "assistant", "content": answer}
-                    )
-                except Exception as exc:
-                    error_text = (
-                        f"Unable to generate an answer: {exc}\n\n"
-                        "Check the FAISS index files and GROQ_API_KEY configuration."
-                    )
-                    st.error(error_text)
-                    st.session_state.chat_messages.append(
-                        {"role": "assistant", "content": error_text}
-                    )
-
-    if st.button("🧹 Clear conversation"):
-        st.session_state.chat_messages = []
-        st.rerun()
+        st.session_state.chat_messages.append({
+            "role": "assistant",
+            "content": (
+                "The report assistant backend is not connected yet. "
+                "Once integrated, this section will answer using "
+                "annual report evidence and page citations."
+            )
+        })
 
 
-# ============================================================
-# REPORT LIBRARY — EXISTING PDF EXTRACTION + INDEX BUILDER
-# ============================================================
+# --------------------------------------------------
+# 11. REPORT LIBRARY TAB
+# --------------------------------------------------
 
 with library_tab:
+
     st.markdown(
-        '<div class="section-title">Annual report library</div>',
-        unsafe_allow_html=True,
-    )
-    st.markdown(
-        '<div class="section-subtitle">Upload PDFs, extract page-wise text and '
-        'build the searchable report index.</div>',
-        unsafe_allow_html=True,
+        '<div class="section-heading">📂 Annual Report Library</div>',
+        unsafe_allow_html=True
     )
 
-    st.info(
-        "Your current src/build_index.py is configured for these exact files: "
-        "TCS_FY2026_pages.jsonl, Infosys_FY2026_pages.jsonl and "
-        "HCLTech_FY2026_pages.jsonl. Use FY2026 for each report."
+    st.write(
+        "Upload a company's annual report PDF and extract its pages."
     )
 
-    with st.container():
-        left, right = st.columns(2)
-        with left:
-            selected_company = st.selectbox(
-                "Company",
-                COMPANIES,
-                key="upload_company",
-            )
-        with right:
-            selected_year = st.text_input(
-                "Financial year",
-                value="FY2026",
-                key="upload_financial_year",
-            )
+    company = st.selectbox(
+        "Select Company",
+        ["TCS", "Infosys", "HCLTech"],
+        key="pdf_company"
+    )
 
-        pdf_file = st.file_uploader(
-            "Upload annual report PDF",
-            type=["pdf"],
-            key="upload_report_pdf",
+    financial_year = st.text_input(
+        "Financial Year",
+        placeholder="Example: FY2026",
+        key="pdf_year"
+    )
+
+    uploaded_file = st.file_uploader(
+        "Upload Annual Report PDF",
+        type=["pdf"],
+        key="annual_report_pdf"
+    )
+
+    if uploaded_file is not None:
+
+        st.success(f"Selected file: {uploaded_file.name}")
+
+        st.caption(
+            f"File size: {uploaded_file.size / (1024 * 1024):.2f} MB"
         )
 
-        if pdf_file is not None:
-            st.caption(
-                f"{pdf_file.name} · {pdf_file.size / (1024 * 1024):.2f} MB"
-            )
+        if st.button("⚙️ Extract PDF Text", use_container_width=True):
 
-        if st.button(
-            "⚙️ Extract report text",
-            type="primary",
-            use_container_width=True,
-            disabled=pdf_file is None,
-        ):
-            if not selected_year.strip():
-                st.error("Please enter the financial year.")
+            if not financial_year.strip():
+                st.warning("Please enter the financial year.")
+
             else:
-                try:
-                    with st.spinner("Extracting report pages..."):
-                        extraction_result = extract_pdf(
-                            pdf_file,
-                            selected_company,
-                            selected_year.strip(),
+                with st.spinner("Extracting annual report pages..."):
+
+                    try:
+                        result = extract_pdf(
+                            uploaded_file,
+                            company,
+                            financial_year.strip()
                         )
 
-                    st.success("PDF extraction completed.")
-                    r1, r2 = st.columns(2)
-                    r1.metric(
-                        "Total PDF pages",
-                        extraction_result["total_pdf_pages"],
-                    )
-                    r2.metric(
-                        "Pages with extracted text",
-                        extraction_result["extracted_pages"],
-                    )
-                    st.code(extraction_result["output_path"])
+                        st.success("PDF extraction completed successfully!")
 
-                    st.session_state.extraction_history.append(
-                        {
-                            "Company": selected_company,
-                            "Financial year": selected_year.strip(),
-                            "PDF file": pdf_file.name,
-                            "Total pages": extraction_result["total_pdf_pages"],
-                            "Text pages": extraction_result["extracted_pages"],
-                        }
-                    )
-                except Exception as exc:
-                    st.error(f"PDF extraction failed: {exc}")
+                        m1, m2 = st.columns(2)
 
-    st.markdown("### Required reports")
-    current_status = report_status()
-    for filename, exists in current_status.items():
-        st.write(
-            f"{'🟢' if exists else '⚪'} `{filename}` — "
-            f"{'Extracted' if exists else 'Waiting for extraction'}"
-        )
+                        m1.metric(
+                            "Total PDF Pages",
+                            result["total_pdf_pages"]
+                        )
 
-    all_reports_ready = all(current_status.values())
-    if st.button(
-        "🧠 Build / refresh RAG index",
-        type="primary",
-        use_container_width=True,
-        disabled=not all_reports_ready,
-    ):
-        try:
-            with st.spinner(
-                "Creating embeddings and building the FAISS index. "
-                "The first run may take several minutes..."
-            ):
-                build_index()
-            st.cache_resource.clear()
-            st.success("RAG index built. Open AI Report Assistant to ask questions.")
-            st.rerun()
-        except Exception as exc:
-            st.error(f"Index building failed: {exc}")
+                        m2.metric(
+                            "Pages With Extracted Text",
+                            result["extracted_pages"]
+                        )
+
+                        st.markdown("#### Extraction Details")
+
+                        st.write("Company:", company)
+                        st.write("Financial Year:", financial_year)
+                        st.write("File:", uploaded_file.name)
+                        st.write("Output location:")
+
+                        st.code(result["output_path"])
+
+                        st.session_state.extraction_history.append({
+                            "Company": company,
+                            "Financial Year": financial_year,
+                            "File Name": uploaded_file.name,
+                            "Total Pages": result["total_pdf_pages"],
+                            "Extracted Pages": result["extracted_pages"],
+                            "Output Path": result["output_path"]
+                        })
+
+                    except Exception as error:
+                        st.error(f"PDF extraction failed: {error}")
+
+    st.divider()
+
+    st.markdown("#### Previously Processed Reports")
 
     if st.session_state.extraction_history:
-        st.markdown("### Recent extraction activity")
-        st.dataframe(
-            pd.DataFrame(st.session_state.extraction_history),
-            use_container_width=True,
-            hide_index=True,
+
+        history_df = pd.DataFrame(
+            st.session_state.extraction_history
         )
 
+        st.dataframe(
+            history_df,
+            use_container_width=True,
+            hide_index=True
+        )
 
-# -------------------- FOOTER --------------------
+    else:
+        st.caption("No reports have been processed in this session yet.")
+
+
+# --------------------------------------------------
+# 12. FOOTER
+# --------------------------------------------------
 
 st.divider()
+
 st.markdown(
     """
     <div style="text-align:center; color:#64748b; padding:10px;">
-        <b>ITLens AI</b> · Annual Report Intelligence & Comparison Platform<br>
+        <b>ITLens AI</b> | Annual Report Intelligence & Comparison Platform
+        <br>
         <small>HCL Hackathon 2026</small>
     </div>
     """,
-    unsafe_allow_html=True,
+    unsafe_allow_html=True
 )
